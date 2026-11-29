@@ -108,6 +108,7 @@ final class VideoSlides: ObservableObject {
     @Published var output: Output = .pptx
     @Published var fileName = ""
     @Published var includeVideo = true
+    @Published var splitSound = true
 
     @Published var status: String?
     @Published var progress: Double?
@@ -385,7 +386,7 @@ final class VideoSlides: ObservableObject {
             let cues = Matcher.tidy(timeline().map { Cue(slide: $0.slide, start: $0.start) }, slideCount: slides.count, duration: duration)
             let plan = Export.Plan(slides: slides, cues: cues, duration: duration, wav: wav, recording: video,
                                    includeRecording: includeVideo, title: base,
-                                   finds: Keywords.find(Session.shared.searches, in: lines))
+                                   finds: Keywords.find(Session.shared.searches, in: lines), splitAudio: splitSound)
             run("Making the Camtasia project…") {
                 try Export.camtasia(plan, to: url)
                 return url.pathExtension.lowercased() == "cmproj" ? url : url.appendingPathExtension("cmproj")
@@ -1110,6 +1111,7 @@ struct DownloadStep: View {
                 .padding(14)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.06)))
                 if m.output == .camtasia {
+                    Toggle("Cut the sound at each slide (each slide gets its own audio clip)", isOn: $m.splitSound)
                     Toggle("Also put the original video in the Media Bin", isOn: $m.includeVideo)
                 }
                 if (m.output == .word || m.output == .pptx) && m.lines.isEmpty {

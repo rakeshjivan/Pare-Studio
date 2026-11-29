@@ -20,6 +20,8 @@ enum Export {
         var binOnly: Set<Int>? = nil
         /// Keyword finds, added as timeline markers.
         var finds: [Find] = []
+        /// Cut the sound into one clip per slide, so each slide has its own matching piece of audio.
+        var splitAudio = false
     }
 
     // MARK: Camtasia
@@ -58,9 +60,9 @@ enum Export {
             ["id": id, "src": src, "rect": rect, "lastMod": stamp, "loudnessNormalization": true,
              "sourceTracks": tracks, "metadata": ["timeAdded": stamp]]
         }
-        func clip(_ type: String, src: Int, start: Int64, duration: Int64, mediaDuration: Int64) -> [String: Any] {
+        func clip(_ type: String, src: Int, start: Int64, duration: Int64, mediaDuration: Int64, mediaStart: Int64 = 0) -> [String: Any] {
             var c: [String: Any] = [
-                "id": newID(), "_type": type, "start": start, "duration": duration, "mediaStart": 0,
+                "id": newID(), "_type": type, "start": start, "duration": duration, "mediaStart": mediaStart,
                 "mediaDuration": mediaDuration, "scalar": 1,
                 "metadata": ["audiateLinkedSession": "", "clipSpeedAttribute": ["type": "bool", "value": false],
                              "colorAttribute": ["type": "color", "value": [0, 0, 0, 0]], "effectApplied": "none"],
@@ -117,9 +119,16 @@ enum Export {
             guard end > c.start, let src = slideSource[c.slide] else { continue }
             slideClips.append(clip("IMFile", src: src, start: ticks(c.start), duration: ticks(end - c.start), mediaDuration: 1))
         }
-        // Track 2: the sound, whole.
+        // Track 2: the sound, whole, or cut where each slide starts.
         let audioTicks = Int64(samples) * ticksPerSecond / 44100
-        let audioClips = [clip("AMFile", src: audioID, start: 0, duration: audioTicks, mediaDuration: audioTicks)]
+        var audioClips = [clip("AMFile", src: audioID, start: 0, duration: audioTicks, mediaDuration: audioTicks)]
+        if p.splitAudio {
+            let cuts = Array(Set([Int64(0)] + p.cues.map { ticks($0.start) }.filter { $0 > 0 && $0 < audioTicks })).sorted()
+            audioClips = cuts.enumerated().map { i, start in
+                let end = i + 1 < cuts.count ? cuts[i + 1] : audioTicks
+                return clip("AMFile", src: audioID, start: start, duration: end - start, mediaDuration: end - start, mediaStart: start)
+            }
+        }
 
         func attributes() -> [String: Any] {
             ["ident": "", "audioMuted": false, "videoHidden": false, "magnetic": false, "matte": 0, "solo": false,
