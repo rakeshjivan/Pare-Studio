@@ -12,6 +12,7 @@ struct TranscriptJob: Identifiable {
     var lines: [Line] = []
     var duration: Double = 0
     var state: State = .waiting
+    var edited = false
     var name: String { file.deletingPathExtension().lastPathComponent }
     var isDone: Bool { state == .done }
 }
@@ -71,6 +72,115 @@ final class TranscribeModel: ObservableObject {
 
     func setState(_ id: UUID, _ st: TranscriptJob.State) {
         if let i = jobs.firstIndex(where: { $0.id == id }), case .working = jobs[i].state { jobs[i].state = st }
+    }
+
+    // MARK: Editing the transcript
+
+    @Published var playingLine: UUID?
+    let player = AVPlayer()
+    private var stopObserver: Any?
+
+    func lineBinding(_ job: UUID, _ line: UUID) -> Binding<String> {
+        Binding(get: { [weak self] in
+            self?.jobs.first { $0.id == job }?.lines.first { $0.id == line }?.text ?? ""
+        }, set: { [weak self] v in
+            self?.editLine(job, line) { $0.text = v; $0.words = [] }
+        })
+    }
+
+    func editLine(_ job: UUID, _ line: UUID, _ f: (inout Line) -> Void) {
+        guard let j = jobs.firstIndex(where: { $0.id == job }), let i = jobs[j].lines.firstIndex(where: { $0.id == line }) else { return }
+        f(&jobs[j].lines[i])
+        jobs[j].lines[i].end = max(jobs[j].lines[i].end, jobs[j].lines[i].start + 0.1)
+        jobs[j].lines.sort { $0.start < $1.start }
+        jobs[j].edited = true
+    }
+
+    func deleteLine(_ job: UUID, _ line: UUID) {
+        guard let j = jobs.firstIndex(where: { $0.id == job }) else { return }
+        jobs[j].lines.removeAll { $0.id == line }
+        jobs[j].edited = true
+    }
+
+    /// Joins a line with the one after it.
+    func mergeWithNext(_ job: UUID, _ line: UUID) {
+        guard let j = jobs.firstIndex(where: { $0.id == job }), let i = jobs[j].lines.firstIndex(where: { $0.id == line }),
+              i + 1 < jobs[j].lines.count else { return }
+        let next = jobs[j].lines.remove(at: i + 1)
+        jobs[j].lines[i].text += " " + next.text
+        jobs[j].lines[i].end = max(jobs[j].lines[i].end, next.end)
+        jobs[j].lines[i].words += next.words
+        jobs[j].edited = true
+    }
+
+    /// Cuts a long line into two caption lines, at the word nearest the middle.
+    func splitLine(_ job: UUID, _ line: UUID) {
+        guard let j = jobs.firstIndex(where: { $0.id == job }), let i = jobs[j].lines.firstIndex(where: { $0.id == line }) else { return }
+        let l = jobs[j].lines[i]
+        let words = l.text.split(separator: " ", omittingEmptySubsequences: true)
+        guard words.count >= 2 else { return }
+        let half = words.count / 2
+        let firstText = words[..<half].joined(separator: " ")
+        let secondText = words[half...].joined(separator: " ")
+        // Use the speech engine's word time if there is one, else share the time by length.
+        var cut = l.start + (l.end - l.start) * Double(firstText.count) / Double(max(1, l.text.count))
+        if l.words.count == words.count { cut = l.words[half].start }
+        var a = l, b = l
+        a.text = firstText; a.end = cut; a.words = l.words.count == words.count ? Array(l.words[..<half]) : []
+        b.id = UUID(); b.text = secondText; b.start = cut; b.words = l.words.count == words.count ? Array(l.words[half...]) : []
+        jobs[j].lines[i] = a
+        jobs[j].lines.insert(b, at: i + 1)
+        jobs[j].edited = true
+    }
+
+    /// Adds an empty line after this one, for words the speech engine missed.
+    func insertLine(_ job: UUID, after line: UUID) {
+        guard let j = jobs.firstIndex(where: { $0.id == job }), let i = jobs[j].lines.firstIndex(where: { $0.id == line }) else { return }
+        let l = jobs[j].lines[i]
+        let nextStart = i + 1 < jobs[j].lines.count ? jobs[j].lines[i + 1].start : l.end + 2
+        let new = Line(start: l.end, end: max(l.end + 0.5, nextStart), text: "")
+        jobs[j].lines.insert(new, at: i + 1)
+        jobs[j].edited = true
+    }
+
+    /// Plays just this line of the recording, to check what was said.
+    func play(_ job: TranscriptJob, _ l: Line) {
+        if playingLine == l.id { stopPlaying(); return }
+        if (player.currentItem?.asset as? AVURLAsset)?.url != job.file {
+            player.replaceCurrentItem(with: AVPlayerItem(url: job.file))
+        }
+        if let o = stopObserver { player.removeTimeObserver(o); stopObserver = nil }
+        player.seek(to: CMTime(seconds: max(0, l.start - 0.15), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        stopObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: CMTime(seconds: l.end + 0.2, preferredTimescale: 600))], queue: .main) { [weak self] in
+            MainActor.assumeIsolated { self?.stopPlaying() }
+        }
+        playingLine = l.id
+        player.play()
+    }
+
+    func stopPlaying() {
+        player.pause()
+        if let o = stopObserver { player.removeTimeObserver(o); stopObserver = nil }
+        playingLine = nil
+    }
+
+    /// "1:02.5", "01:02:03,250" or "62.5" → seconds.
+    static func parseTime(_ s: String) -> Double? {
+        let parts = s.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".").split(separator: ":")
+        guard !parts.isEmpty, parts.count <= 3 else { return nil }
+        var total = 0.0
+        for p in parts {
+            guard let v = Double(p), v >= 0 else { return nil }
+            total = total * 60 + v
+        }
+        return total
+    }
+
+    static func timeText(_ t: Double) -> String {
+        let tenths = Int((max(0, t) * 10).rounded())
+        let sec = tenths / 10
+        return sec >= 3600 ? String(format: "%d:%02d:%02d.%d", sec / 3600, (sec / 60) % 60, sec % 60, tenths % 10)
+            : String(format: "%d:%02d.%d", sec / 60, sec % 60, tenths % 10)
     }
 
     private func update(_ id: UUID, _ f: (inout TranscriptJob) -> Void) {
@@ -298,11 +408,16 @@ struct TranscribeView: View {
                 if job.isDone {
                     let shown = m.filter.trimmed.isEmpty ? job.lines
                         : job.lines.filter { $0.text.localizedCaseInsensitiveContains(m.filter.trimmed) }
+                    HStack(spacing: 6) {
+                        Image(systemName: "pencil").foregroundStyle(.secondary)
+                        Text(job.edited ? "Edited. Your changes go into everything you save."
+                             : "Click any line to correct it. Change a time by typing it (minutes:seconds). ▶ plays that line.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 6)
                     List(shown) { l in
-                        HStack(alignment: .top, spacing: 10) {
-                            Text(Keywords.hms(l.start)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 60, alignment: .leading)
-                            Text(l.text).textSelection(.enabled)
-                        }
+                        TranscriptLineRow(job: job, line: l)
                     }
                     .listStyle(.inset)
                 } else {
@@ -323,5 +438,76 @@ struct TranscribeView: View {
                 Text("Pick a recording").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+}
+
+
+// MARK: - One editable caption line
+
+struct TranscriptLineRow: View {
+    @ObservedObject private var m = TranscribeModel.shared
+    let job: TranscriptJob
+    let line: Line
+    @FocusState private var editing: Bool
+    @State private var hover = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Button { m.play(job, line) } label: {
+                Image(systemName: m.playingLine == line.id ? "stop.fill" : "play.fill").frame(width: 16)
+            }
+            .buttonStyle(.borderless)
+            .help("Play this line")
+            VStack(alignment: .leading, spacing: 2) {
+                TimeBox(value: line.start) { t in m.editLine(job.id, line.id) { $0.start = t } }
+                TimeBox(value: line.end) { t in m.editLine(job.id, line.id) { $0.end = t } }
+            }
+            .frame(width: 78)
+            TextField("Type what was said", text: m.lineBinding(job.id, line.id), axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(1...6)
+                .focused($editing)
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 6).fill(editing ? Color.accentColor.opacity(0.08) : hover ? Color.secondary.opacity(0.07) : .clear))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(editing ? Color.accentColor.opacity(0.6) : .clear))
+            Menu {
+                Button("Split into two lines") { m.splitLine(job.id, line.id) }
+                Button("Join with the next line") { m.mergeWithNext(job.id, line.id) }
+                Button("Add a line after this") { m.insertLine(job.id, after: line.id) }
+                Divider()
+                Button("Delete this line", role: .destructive) { m.deleteLine(job.id, line.id) }
+            } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .opacity(hover || editing ? 1 : 0.35)
+        }
+        .padding(.vertical, 2)
+        .onHover { hover = $0 }
+    }
+}
+
+/// A time you can retype; it's applied when you press Return or click away.
+struct TimeBox: View {
+    let value: Double
+    let set: (Double) -> Void
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField("", text: $text)
+            .textFieldStyle(.plain)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .focused($focused)
+            .onAppear { text = TranscribeModel.timeText(value) }
+            .onChange(of: value) { _, v in if !focused { text = TranscribeModel.timeText(v) } }
+            .onChange(of: focused) { _, f in if !f { commit() } }
+            .onSubmit { commit() }
+            .help("Start / end time. Type a new one, e.g. 1:02.5")
+    }
+
+    private func commit() {
+        if let t = TranscribeModel.parseTime(text), abs(t - value) > 0.04 { set(t) }
+        text = TranscribeModel.timeText(TranscribeModel.parseTime(text) ?? value)
     }
 }
